@@ -1,8 +1,10 @@
 /***************************************
  * @file mandel.c
  * @author Joseph Hernandez
- * @date 11/22/26
- * @assignment CPE2600-111 Lab 11
+ * @date 11/29/26 
+ * @assignment CPE2600-111 Lab 12
+ *
+ * Expansion of Lab 11 multiprocessing with multithreading expansion
  *
  * Without -p, the program generates one JPEG image.
  *
@@ -12,20 +14,15 @@
  * compile with:
  * Makefile
  *
- * ./mandel -p 5 -x -0.06699218749999991 -y -0.65625 -s 2.0 -e 0.0703125 -m 1000 -W 1000 -H 1000 -o mandel.jpg
- * ffmpeg -y -framerate 10 -start_number 0 -i mandel%d.jpg -c:v mpeg1video -q:v 2 -pix_fmt yuv420p -strict unofficial -loglevel error mandel.mpg 
+ * ./mandel -t 4 -x -0.06699218749999991 -y -0.65625 -s 2.0 -m 1000 -W 1000 -H 1000 -o mandel.jpg
+ *
+ * ./mandel -p 5 -t 4 -x -0.06699218749999991 -y -0.65625 -s 2.0 -e 0.0703125 -m 1000 -W 1000 -H 1000 -o mandel.jpg
+ *
+ * ffmpeg -y -framerate 10 -start_number 0 -i mandel%d.jpg -c:v mpeg1video -q:v 2 -pix_fmt yuv420p -strict unofficial -loglevel error mandel.mpg
  * ffplay mandel.mpg
  *
- * ffprobe -v error -show_entries format=duration -show_entries stream=width,height,r_frame_rate -of default=noprint_wrappers=1 mandel.mpg - gives config info about the movie
+ * ffprobe -v error -show_entries format=duration -show_entries stream=width,height,r_frame_rate -of default=noprint_wrappers=1 mandel.mpg
  *
- * compare time of # of processors: 
- * time ./mandel -p 1 -x -0.06699218749999991 -y -0.65625 -s 2.0 -e 0.0703125 -m 1000 -W 1000 -H 1000 -o mandel.jpg -- 4 min 18.172 s
- * time ./mandel -p 2 -x -0.06699218749999991 -y -0.65625 -s 2.0 -e 0.0703125 -m 1000 -W 1000 -H 1000 -o mandel.jpg -- 2 min 6.384 s
- * time ./mandel -p 5 -x -0.06699218749999991 -y -0.65625 -s 2.0 -e 0.0703125 -m 1000 -W 1000 -H 1000 -o mandel.jpg -- 0 min 49.862 s
- * time ./mandel -p 10 -x -0.06699218749999991 -y -0.65625 -s 2.0 -e 0.0703125 -m 1000 -W 1000 -H 1000 -o mandel.jpg -- 0 min 32.544 s
- * time ./mandel -p 20 -x -0.06699218749999991 -y -0.65625 -s 2.0 -e 0.0703125 -m 1000 -W 1000 -H 1000 -o mandel.jpg -- 0 min 31.520 s
- * BONUS : 
- * time ./mandel -p 13 -x -0.06699218749999991 -y -0.65625 -s 2.0 -e 0.0703125 -m 1000 -W 1000 -H 1000 -o mandel.jpg -- 0 min 28.932 s
  ***************************************/
 
 #define _POSIX_C_SOURCE 200809L
@@ -39,16 +36,31 @@
 #include <limits.h>
 #include <string.h>
 #include <math.h>
+#include <pthread.h>
 
 #include "jpegrw.h"
 
 #define FRAME_COUNT 50
+#define MAX_THREADS 20
+
+//struct for passing all info into thread
+typedef struct {
+    imgRawImage *img;
+    double xmin;
+    double xmax;
+    double ymin;
+    double ymax;
+    int max;
+    unsigned int start_row;
+    unsigned int end_row;
+} ThreadData;
 
 static int iteration_to_color(int iterations, int max);
 static int iterations_at_point(double x, double y, int max);
-static void compute_image(imgRawImage *img, double xmin, double xmax, double ymin, double ymax, int max);
-static int generate_image(double xcenter, double ycenter, double xscale, int width, int height, int max, const char *outfile);
-static int run_movie(int process_limit, double xcenter, double ycenter, double start_scale, double end_scale, int width, int height, int max, const char *outfile);
+static void *compute_image_thread(void *arg);
+static int compute_image(imgRawImage *img, double xmin, double xmax, double ymin, double ymax, int max, int thread_count);
+static int generate_image(double xcenter, double ycenter, double xscale, int width, int height, int max, int thread_count, const char *outfile);
+static int run_movie(int process_limit, int thread_count, double xcenter, double ycenter, double start_scale, double end_scale, int width, int height, int max, const char *outfile);
 static char *make_frame_filename(const char *base, int frame);
 static int parse_integer(const char *text, int *value);
 static int parse_double_value(const char *text, double *value);
@@ -65,6 +77,7 @@ static void show_help();
  *    ./mandel -p 5 -x -0.5 -y 0 -s 0.5
  *
  * The -p (number of processes) command line arg gives movies, image is default
+ * the -t (number of thread) splits processes into specified threads
  */
 int main(int argc, char *argv[]) {
     int option;
@@ -78,8 +91,9 @@ int main(int argc, char *argv[]) {
     int image_width = 1000;
     int image_height = 1000;
     int max_iterations = 1000;
-    
+
     int process_limit = 1;
+    int thread_count = 1;
     int movie_mode = 0;
     int end_scale_set = 0;
 
@@ -94,11 +108,12 @@ int main(int argc, char *argv[]) {
      * -m = maximum iterations
      * -o = output filename
      * -h = help
-     * 
+     *
      * -p = number of simultaneous child processes
      * -e = ending image scale for movie mode
+     * -t = number of threads used to calculate each image
      */
-    while ((option = getopt(argc, argv, "x:y:s:e:W:H:m:o:p:h")) != -1) {
+    while ((option = getopt(argc, argv, "x:y:s:e:W:H:m:o:p:t:h")) != -1) {
         switch (option) {
             case 'x':
                 if (!parse_double_value(optarg, &xcenter)) {
@@ -162,6 +177,14 @@ int main(int argc, char *argv[]) {
                 movie_mode = 1;
                 break;
 
+            case 't':
+                if (!parse_integer(optarg, &thread_count) ||
+                    thread_count < 1 || thread_count > MAX_THREADS) {
+                    fprintf(stderr, "Thread count must be between 1 and %d.\n", MAX_THREADS);
+                    return EXIT_FAILURE;
+                }
+                break;
+
             case 'h':
                 show_help();
                 return EXIT_SUCCESS;
@@ -205,18 +228,19 @@ int main(int argc, char *argv[]) {
         }
 
         printf("Mandelbrot movie settings:\n");
-        printf("Center X:        %.15f\n", xcenter);
-        printf("Center Y:        %.15f\n", ycenter);
-        printf("Starting scale:  %g\n", xscale);
-        printf("Ending scale:    %g\n", end_scale);
-        printf("Image width:     %d\n", image_width);
-        printf("Image height:    %d\n", image_height);
-        printf("Max iterations:  %d\n", max_iterations);
-        printf("Total frames:    %d\n", FRAME_COUNT);
-        printf("Child processes: %d\n\n", process_limit);
+        printf("Center X:         %.15f\n", xcenter);
+        printf("Center Y:         %.15f\n", ycenter);
+        printf("Starting scale:   %g\n", xscale);
+        printf("Ending scale:     %g\n", end_scale);
+        printf("Image width:      %d\n", image_width);
+        printf("Image height:     %d\n", image_height);
+        printf("Max iterations:   %d\n", max_iterations);
+        printf("Total frames:      %d\n", FRAME_COUNT);
+        printf("Child processes:  %d\n", process_limit);
+        printf("Threads per image: %d\n\n", thread_count);
 
         fflush(stdout);
-        return run_movie(process_limit, xcenter, ycenter, xscale, end_scale, image_width, image_height, max_iterations, outfile);
+        return run_movie(process_limit, thread_count, xcenter, ycenter, xscale, end_scale, image_width, image_height, max_iterations, outfile);
     }
 
     // if -p was not supplied
@@ -233,9 +257,10 @@ int main(int argc, char *argv[]) {
     printf("Image width:    %d\n", image_width);
     printf("Image height:   %d\n", image_height);
     printf("Max iterations: %d\n", max_iterations);
+    printf("Threads:        %d\n", thread_count);
     printf("Output file:    %s\n\n", outfile);
 
-    if (generate_image(xcenter, ycenter, xscale, image_width, image_height, max_iterations, outfile) != 0) {
+    if (generate_image(xcenter, ycenter, xscale, image_width, image_height, max_iterations, thread_count, outfile) != 0) {
         return EXIT_FAILURE;
     }
 
@@ -256,7 +281,7 @@ int main(int argc, char *argv[]) {
  * 1 = fail
  */
 
-static int generate_image(double xcenter, double ycenter, double xscale, int width, int height, int max, const char *outfile) {
+static int generate_image(double xcenter, double ycenter, double xscale, int width, int height, int max, int thread_count, const char *outfile) {
     imgRawImage *img;
     double yscale;
 
@@ -273,7 +298,12 @@ static int generate_image(double xcenter, double ycenter, double xscale, int wid
     // set image to black initially
     setImageCOLOR(img, 0x000000);
 
-    compute_image(img, xcenter - xscale / 2.0, xcenter + xscale / 2.0, ycenter - yscale / 2.0, ycenter + yscale / 2.0, max);
+    // calculate image using specified # of threads
+    if (compute_image(img, xcenter - xscale / 2.0, xcenter + xscale / 2.0, ycenter - yscale / 2.0, ycenter + yscale / 2.0, max, thread_count) != 0) {
+        fprintf(stderr, "Unable to compute image.\n");
+        freeRawImage(img);
+        return 1;
+    }
 
     // save image as a jpeg
     if (storeJpegImageFile(img, outfile) != 0) {
@@ -288,7 +318,7 @@ static int generate_image(double xcenter, double ycenter, double xscale, int wid
 
 
 // create the 50 frames using a specified amount of processes
-static int run_movie(int process_limit, double xcenter, double ycenter, double start_scale, double end_scale, int width, int height, int max, const char *outfile) {
+static int run_movie(int process_limit, int thread_count, double xcenter, double ycenter, double start_scale, double end_scale, int width, int height, int max, const char *outfile) {
     int next_frame = 0;
     int active_children = 0;
     int completed_frames = 0;
@@ -304,7 +334,7 @@ static int run_movie(int process_limit, double xcenter, double ycenter, double s
             char *frame_filename;
 
             /*
-             * calculate the zoom 
+             * calculate the zoom
              *
              * frame 0 uses the starting scale.
              * frame 49 uses the ending scale.
@@ -312,8 +342,10 @@ static int run_movie(int process_limit, double xcenter, double ycenter, double s
 
             fraction = (double)next_frame / (FRAME_COUNT - 1);
             current_scale = start_scale * pow(end_scale / start_scale, fraction);
+
             // assign unique name to each frame
             frame_filename = make_frame_filename(outfile, next_frame);
+
             // make sure none of the names fail to be made
             if (frame_filename == NULL) {
                 fprintf(stderr, "Unable to create frame filename.\n");
@@ -321,10 +353,12 @@ static int run_movie(int process_limit, double xcenter, double ycenter, double s
                 had_error = 1;
                 break;
             }
+
             fflush(stdout);
 
             // create child process
             pid = fork();
+
             // make sure fork worked
             if (pid < 0) {
                 perror("fork");
@@ -334,11 +368,12 @@ static int run_movie(int process_limit, double xcenter, double ycenter, double s
                 break;
             }
 
-            if (pid == 0)
-            {
+            if (pid == 0) {
                 // child process
                 int result;
-                result = generate_image(xcenter, ycenter, current_scale, width, height, max, frame_filename);
+
+                // generate image using requested # of threads inside child process
+                result = generate_image(xcenter, ycenter, current_scale, width, height, max, thread_count, frame_filename);
                 free(frame_filename);
 
                 _exit(result == 0 ? EXIT_SUCCESS : EXIT_FAILURE);
@@ -347,7 +382,8 @@ static int run_movie(int process_limit, double xcenter, double ycenter, double s
             // parent process
             printf("Started frame %d: %s (PID %ld)\n", next_frame, frame_filename, (long)pid);
             free(frame_filename);
-            // keep counts of child process and frames
+
+            // count children/frames
             active_children++;
             next_frame++;
         }
@@ -379,7 +415,7 @@ static int run_movie(int process_limit, double xcenter, double ycenter, double s
             }
         }
 
-        // if failure, wait for children 
+        // if failure, wait for children
         if (stop_launching && active_children == 0) {
             break;
         }
@@ -451,26 +487,106 @@ static int iterations_at_point(double x, double y, int max) {
 
 
 // given the coordinates find the mandel image from the position
-static void compute_image(imgRawImage *img, double xmin, double xmax, double ymin, double ymax, int max) {
+
+static int compute_image(imgRawImage *img, double xmin, double xmax, double ymin, double ymax, int max, int thread_count) {
+    pthread_t threads[MAX_THREADS];
+    ThreadData thread_data[MAX_THREADS];
+
+    unsigned int height;
+    unsigned int rows_per_thread;
+    unsigned int extra_rows;
+    unsigned int next_row = 0;
+
+    int i;
+    int j;
+    int result;
+    int threads_created = 0;
+    int had_error = 0;
+
+    if (img == NULL || img->lpData == NULL ||
+        thread_count < 1 || thread_count > MAX_THREADS) {
+        return 1;
+    }
+
+    height = img->height;
+
+    // divide the image rows between threads
+    rows_per_thread = height / (unsigned int)thread_count;
+    extra_rows = height % (unsigned int)thread_count;
+
+    // create specified # of threads
+    for (i = 0; i < thread_count; i++) {
+        unsigned int assigned_rows = rows_per_thread;
+
+        // assign extra rows
+        if ((unsigned int)i < extra_rows) {
+            assigned_rows++;
+        }
+        thread_data[i].img = img;
+        thread_data[i].xmin = xmin;
+        thread_data[i].xmax = xmax;
+        thread_data[i].ymin = ymin;
+        thread_data[i].ymax = ymax;
+        thread_data[i].max = max;
+        thread_data[i].start_row = next_row;
+        thread_data[i].end_row = next_row + assigned_rows;
+
+        next_row += assigned_rows;
+        result = pthread_create(&threads[i], NULL, compute_image_thread, &thread_data[i]);
+
+        if (result != 0) {
+            fprintf(stderr, "Unable to create thread %d: %s\n", i, strerror(result));
+
+            // wait for threads
+            for (j = 0; j < threads_created; j++) {
+                result = pthread_join(threads[j], NULL);
+                if (result != 0) {
+                    fprintf(stderr, "Unable to join thread %d: %s\n", j, strerror(result));
+                }
+            }
+            return 1;
+        }
+        threads_created++;
+    }
+    // wait for all threads to finish 
+    for (i = 0; i < threads_created; i++) {
+        result = pthread_join(threads[i], NULL);
+
+        if (result != 0) {
+            fprintf(stderr, "Unable to join thread %d: %s\n", i, strerror(result));
+            had_error = 1;
+        }
+    }
+    return had_error;
+}
+
+
+static void *compute_image_thread(void *arg) {
+    ThreadData *data = (ThreadData *)arg;
     unsigned int x;
     unsigned int y;
-    unsigned int width = img->width;
-    unsigned int height = img->height;
-    for (y = 0; y < height; y++) {
+    unsigned int width = data->img->width;
+    unsigned int height = data->img->height;
+
+    for (y = data->start_row; y < data->end_row; y++) {
         for (x = 0; x < width; x++) {
             double real;
             double imaginary;
             int iterations;
 
             // seperate position to complex number
-            real = xmin + (double)x * (xmax - xmin) / width;
-            imaginary = ymin + (double)y * (ymax - ymin) / height;
+            real = data->xmin + (double)x * (data->xmax - data->xmin) / width;
+            imaginary = data->ymin + (double)y * (data->ymax - data->ymin) / height;
+
             // find iterations at that point
-            iterations = iterations_at_point(real, imaginary, max);
+            iterations = iterations_at_point(real, imaginary, data->max);
+
             // set color based on iterations
-            setPixelCOLOR(img, x, y, iteration_to_color(iterations, max));
+            setPixelCOLOR(data->img, x, y, iteration_to_color(iterations, data->max));
         }
     }
+
+    return NULL;
 }
 
 static int iteration_to_color(int iterations, int max) {
@@ -522,7 +638,7 @@ static int parse_double_value(const char *text, double *value) {
 
 
 // display usage
-static void show_help() {
+static void show_help(void) {
     printf("Usage: Mandel options\n\n");
     printf("Original image options:\n");
     printf("-x <coord>    X coordinate of image center.\n");
@@ -532,12 +648,14 @@ static void show_help() {
     printf("-H <pixels>   Image height.\n");
     printf("-m <max>      Maximum iterations.\n");
     printf("-o <file>     Output filename or movie prefix.\n");
+    printf("-t <number>   Number of threads (1-20).\n");
     printf("-p <number>   Number of simultaneous child processes.\n");
     printf("-e <scale>    Ending scale for movie mode.\n");
     printf("-h            Display help message.\n");
     printf("\nExamples:\n");
     printf("Single image:\n");
-    printf("./mandel -x -0.5 -y 0 -s 0.5\n");
-    printf("\nMovie using five processes:\n");
-    printf("./mandel -p 5 -x -0.5 -y 0 -s 0.5 -e 0.001\n");
+    printf("./mandel -t 4 -x -0.5 -y 0 -s 0.5\n");
+    printf("\nMovie using five processes and four threads:\n");
+    printf("./mandel -p 5 -t 4 -x -0.5 -y 0 -s 0.5 -e 0.001\n");
 }
+
