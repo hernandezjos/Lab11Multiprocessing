@@ -31,7 +31,7 @@ Key implementation details:
 * Lab 12: 
 ![Runtime with Mixed thread/process Configurations](mandeltimes2.png)
 
-
+* The chart shows the dramatic increases in speed when using multiprocessing and multithreading. Multiprocessing can be seen to have a greater impact in overall speed as comparing 1 thread and 20 processes (30.286s) to 1 process and 20 threads (34.728s). The most efficient configuration tested was 5 processes and 20 threads. However it is likely that with more fine tuning a more efficient configuration may be possible.
 
 ### Prerequisites
 ```bash
